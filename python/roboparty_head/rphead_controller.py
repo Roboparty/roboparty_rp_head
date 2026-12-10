@@ -75,7 +75,12 @@ class HeadController:
         kd: float = DEFAULT_KD,
         control_dt: float = DEFAULT_CONTROL_DT,
         motor_factory: Callable[..., Any] | None = None,
+        yaw_zero: float = 0.0,
+        pitch_zero: float = 0.0,
     ) -> None:
+        """``yaw_zero`` / ``pitch_zero`` are the encoder angles (deg) of the
+        mechanical zero.  All public angles (limits, status, move, look_at) are
+        in the robot frame, i.e. ``raw_deg - zero``."""
         if motor_factory is None:
             if motors_py is None:
                 raise RuntimeError("motors_py is not installed")
@@ -92,6 +97,7 @@ class HeadController:
 
         self._limit_min = list(DEFAULT_LIMIT_MIN)
         self._limit_max = list(DEFAULT_LIMIT_MAX)
+        self._zero = [float(yaw_zero), float(pitch_zero)]
         self._motors: list[Any | None] = [None, None]
 
         self._lock = threading.RLock()
@@ -107,6 +113,28 @@ class HeadController:
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
+
+    # -- robot frame <-> raw encoder frame --------------------------------
+    def _robot_deg(self, index: int, raw_deg: float) -> float:
+        return float(raw_deg) - self._zero[index]
+
+    def _raw_rad(self, index: int, deg: float) -> float:
+        return math.radians(float(deg) + self._zero[index])
+
+    @property
+    def zero_offsets(self) -> tuple[float, float]:
+        """Encoder angle of the mechanical zero per axis (deg)."""
+        return (self._zero[0], self._zero[1])
+
+    def set_zero_offsets(self, yaw_zero: float | None = None,
+                         pitch_zero: float | None = None) -> tuple[float, float]:
+        """Set the software zero (robot frame) without touching the motors."""
+        with self._lock:
+            if yaw_zero is not None:
+                self._zero[0] = float(yaw_zero)
+            if pitch_zero is not None:
+                self._zero[1] = float(pitch_zero)
+        return (self._zero[0], self._zero[1])
 
     def probe(self, timeout: float = 0.2) -> list[dict[str, Any]]:
         """Read-only: create drivers, request feedback, return status. Never enables."""
@@ -219,7 +247,7 @@ class HeadController:
         target = _clamp(float(deg), self._limit_min[index], self._limit_max[index])
         with self._lock:
             self._require_enabled()
-            self._final[index] = math.radians(target)
+            self._final[index] = self._raw_rad(index, target)
             self._speed[index] = speed if speed > 0 else DEFAULT_SPEED_DEG_S
         return target
 
@@ -235,8 +263,8 @@ class HeadController:
         pitch = _clamp(float(pitch_deg), self._limit_min[1], self._limit_max[1])
         with self._lock:
             self._require_enabled()
-            self._final[0] = math.radians(yaw)
-            self._final[1] = math.radians(pitch)
+            self._final[0] = self._raw_rad(0, yaw)
+            self._final[1] = self._raw_rad(1, pitch)
             self._speed[0] = yaw_speed if yaw_speed > 0 else DEFAULT_SPEED_DEG_S
             self._speed[1] = pitch_speed if pitch_speed > 0 else DEFAULT_SPEED_DEG_S
         return yaw, pitch
@@ -251,12 +279,14 @@ class HeadController:
             if motor is None:
                 result.append({"axis": index + 1, "present": False})
                 continue
+            raw_deg = float(motor.get_motor_pos()) * 180.0 / math.pi
             result.append({
                 "axis": index + 1,
                 "name": "yaw" if index == 0 else "pitch",
                 "id": self._ids[index],
                 "present": True,
-                "deg": float(motor.get_motor_pos()) * 180.0 / math.pi,
+                "deg": self._robot_deg(index, raw_deg),
+                "raw_deg": raw_deg,
                 "temp_c": float(motor.get_motor_temperature()),
                 "error": int(motor.get_error_id()),
                 "pending": int(motor.get_response_count()),
@@ -264,8 +294,13 @@ class HeadController:
         return result
 
     def get_joint_deg(self, axis: int | str) -> float:
-        motor = self._motor(axis)
-        return float(motor.get_motor_pos()) * 180.0 / math.pi
+        index = _axis_index(axis)
+        motor = self._motor_at(index)
+        return self._robot_deg(index, float(motor.get_motor_pos()) * 180.0 / math.pi)
+
+    def get_raw_joint_deg(self, axis: int | str) -> float:
+        """Encoder angle without the software zero (diagnostics)."""
+        return float(self._motor_at(_axis_index(axis)).get_motor_pos()) * 180.0 / math.pi
 
     def get_temp(self, axis: int | str) -> float:
         return float(self._motor(axis).get_motor_temperature())
@@ -303,7 +338,9 @@ class HeadController:
             raise RuntimeError("head motors are not enabled: call init_motors(enable=True) or enable()")
 
     def _motor(self, axis: int | str) -> Any:
-        index = _axis_index(axis)
+        return self._motor_at(_axis_index(axis))
+
+    def _motor_at(self, index: int) -> Any:
         motor = self._motors[index]
         if motor is None:
             raise RuntimeError("head motors not initialized: call init_motors() first")
