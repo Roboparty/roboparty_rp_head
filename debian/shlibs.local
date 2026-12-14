@@ -1,0 +1,4 @@
+# dpkg-shlibdeps runs on the build host and picked Debian's package name
+# (libspdlog1.12-fmt9) for libspdlog.so.1.12. Ubuntu ships the same ABI as
+# libspdlog1.12 (the fmt9-flavoured build), so pin the dependency name here.
+libspdlog 1.12 libspdlog1.12 (>= 1:1.12.0+ds-2)
