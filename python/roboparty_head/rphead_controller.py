@@ -53,6 +53,14 @@ def _clamp(value: float, low: float, high: float) -> float:
     return low if value < low else high if value > high else value
 
 
+def _validate_gains(kp: float, kd: float) -> tuple[float, float]:
+    kp_f = float(kp)
+    kd_f = float(kd)
+    if not math.isfinite(kp_f) or not math.isfinite(kd_f) or kp_f < 0.0 or kd_f < 0.0:
+        raise ValueError("kp and kd must be finite and >= 0")
+    return kp_f, kd_f
+
+
 def step_towards(current: float, target: float, max_step: float) -> float:
     """Move ``current`` toward ``target`` by at most ``max_step``."""
     diff = target - current
@@ -361,16 +369,21 @@ class HeadController:
             motors = [motor for motor in self._motors if motor is not None]
             if self._enabled:
                 try:
+                    send_ok = True
                     for index, motor in enumerate(motors):
-                        motor.motor_mit_cmd(
+                        result = motor.motor_mit_cmd(
                             self._current[index], 0.0,
                             self._kp[index], self._kd[index], 0.0,
                         )
+                        if result is False:
+                            send_ok = False
                 except Exception:
                     self._last_send_ok = False
                     return False
                 self._mit_frame_count += len(motors)
-                self._last_send_ok = True
+                self._last_send_ok = send_ok
+                if not send_ok:
+                    return False
             else:
                 try:
                     if motors_py is not None:
@@ -413,18 +426,26 @@ class HeadController:
         return int(self._motor(axis).get_error_id())
 
     def set_axis_gains(self, axis: int | str, kp: float, kd: float) -> None:
-        """Set one axis's MIT gains; applied on the next control tick."""
+        """Set one axis's MIT gains; applied on the next control tick.
+
+        ``kp`` and ``kd`` must be finite and >= 0 (ValueError otherwise).
+        """
         index = _axis_index(axis)
+        kp_f, kd_f = _validate_gains(kp, kd)
         with self._lock:
-            self._kp[index] = float(kp)
-            self._kd[index] = float(kd)
+            self._kp[index] = kp_f
+            self._kd[index] = kd_f
 
     def set_gains(self, kp: float, kd: float) -> None:
-        """Set both axes' MIT gains; applied on the next control tick."""
+        """Set both axes' MIT gains; applied on the next control tick.
+
+        ``kp`` and ``kd`` must be finite and >= 0 (ValueError otherwise).
+        """
+        kp_f, kd_f = _validate_gains(kp, kd)
         with self._lock:
             for index in range(2):
-                self._kp[index] = float(kp)
-                self._kd[index] = float(kd)
+                self._kp[index] = kp_f
+                self._kd[index] = kd_f
 
     def set_limits(self, axis: int | str, min_deg: float, max_deg: float) -> None:
         if min_deg > max_deg:

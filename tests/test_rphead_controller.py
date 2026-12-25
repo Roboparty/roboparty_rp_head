@@ -53,6 +53,7 @@ class FakeMotor:
         self.init_result = 0
         self.zero_result = None
         self.zero_raises: Exception | None = None
+        self.mit_result = None
         self.mit_raises: Exception | None = None
         self.refresh_count = 0
         self.mit_calls: list[tuple[float, float, float, float, float]] = []
@@ -86,7 +87,7 @@ class FakeMotor:
         self.response_count += 1
         if self.respond_on_mit:
             self.response_count = 0
-        return None
+        return self.mit_result
 
     def set_motor_zero(self):
         self.bus_actions.append("set_motor_zero")
@@ -171,6 +172,50 @@ class HeadControllerTest(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 ctrl.set_axis_gains(3, 1.0, 1.0)
+        finally:
+            ctrl.deinit_motors()
+
+    def test_gain_validation_rejects_invalid_and_accepts_zero(self) -> None:
+        factory = FakeFactory()
+        ctrl = HeadController(motor_factory=factory, kp=55.0, kd=5.0)
+        try:
+            bad_values = (float("nan"), float("inf"), float("-inf"), -1.0, -0.001)
+            for bad in bad_values:
+                with self.assertRaises(ValueError):
+                    ctrl.set_axis_gains(1, bad, 5.0)
+                with self.assertRaises(ValueError):
+                    ctrl.set_axis_gains("pitch", 55.0, bad)
+                with self.assertRaises(ValueError):
+                    ctrl.set_gains(bad, 5.0)
+                with self.assertRaises(ValueError):
+                    ctrl.set_gains(55.0, bad)
+            # Zero and positive finite gains are accepted.
+            ctrl.set_axis_gains(1, 0.0, 0.0)
+            ctrl.set_axis_gains("pitch", 55.0, 5.0)
+            ctrl.set_gains(0.0, 0.0)
+            ctrl.set_gains(100.0, 2.0)
+        finally:
+            ctrl.deinit_motors()
+
+    def test_enabled_refresh_reports_mit_send_failure(self) -> None:
+        factory = FakeFactory()
+        ctrl = HeadController(motor_factory=factory, kp=55.0, kd=5.0, control_dt=0.01)
+        try:
+            ctrl.init_motors(enable=True)
+            yaw = factory.motors[1]
+            pitch = factory.motors[2]
+            self.wait_until(lambda: yaw.mit_calls and pitch.mit_calls)
+
+            yaw.mit_result = False
+            self.assertFalse(ctrl.refresh(timeout=0.05))
+            self.assertFalse(ctrl.diagnostics()["last_send_ok"])
+
+            yaw.mit_result = None
+            # Let any in-flight failed fake call settle before checking recovery.
+            time.sleep(0.03)
+            self.assertTrue(ctrl.refresh(timeout=0.05))
+            self.assertTrue(ctrl.diagnostics()["last_send_ok"])
+            self.assertTrue(ctrl.is_enabled())
         finally:
             ctrl.deinit_motors()
 
