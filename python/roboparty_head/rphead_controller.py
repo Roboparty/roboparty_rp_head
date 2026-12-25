@@ -53,6 +53,14 @@ def _clamp(value: float, low: float, high: float) -> float:
     return low if value < low else high if value > high else value
 
 
+def _validate_gains(kp: float, kd: float) -> tuple[float, float]:
+    kp_f = float(kp)
+    kd_f = float(kd)
+    if not math.isfinite(kp_f) or not math.isfinite(kd_f) or kp_f < 0.0 or kd_f < 0.0:
+        raise ValueError("kp and kd must be finite and >= 0")
+    return kp_f, kd_f
+
+
 def step_towards(current: float, target: float, max_step: float) -> float:
     """Move ``current`` toward ``target`` by at most ``max_step``."""
     diff = target - current
@@ -91,8 +99,8 @@ class HeadController:
         self.yaw_id = int(yaw_id)
         self.pitch_id = int(pitch_id)
         self._ids = (self.yaw_id, self.pitch_id)
-        self._kp = (float(kp), float(kp))
-        self._kd = (float(kd), float(kd))
+        self._kp = [float(kp), float(kp)]
+        self._kd = [float(kd), float(kd)]
         self._dt = float(control_dt)
 
         self._limit_min = list(DEFAULT_LIMIT_MIN)
@@ -109,6 +117,11 @@ class HeadController:
         self._thread: threading.Thread | None = None
         self._running = False
         self._refresh_index = 0  # alternate refresh target: yaw, pitch, yaw, ...
+        # control-loop diagnostics (see diagnostics())
+        self._control_last_tick_at = 0.0  # time.monotonic(); 0 = never ticked
+        self._control_ticks = 0
+        self._mit_frame_count = 0
+        self._last_send_ok = True
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -156,6 +169,12 @@ class HeadController:
         self._create_motors()
         if not enable:
             self._wait_feedback(feedback_timeout)
+            with self._lock:
+                for i, motor in enumerate(self._motors):
+                    assert motor is not None
+                    self._current[i] = float(motor.get_motor_pos())
+                    self._final[i] = self._current[i]
+                self._opened = True
             return
 
         for index, motor in enumerate(self._motors):
@@ -228,6 +247,14 @@ class HeadController:
         with self._lock:
             self._opened = False
 
+    def is_initialized(self) -> bool:
+        with self._lock:
+            return bool(self._opened)
+
+    def is_enabled(self) -> bool:
+        with self._lock:
+            return bool(self._enabled)
+
     def close(self) -> None:
         self.deinit_motors()
 
@@ -293,6 +320,96 @@ class HeadController:
             })
         return result
 
+    def state(self) -> dict[str, Any]:
+        """Read-only cached snapshot in the robot frame (sends no CAN frames).
+
+        Position/target/speed are in degrees; torque and MOS temperature are
+        intentionally not exposed.
+        """
+        with self._lock:
+            targets = [math.degrees(self._final[i]) - self._zero[i] for i in range(2)]
+            degs = [0.0, 0.0]
+            temps = [0.0, 0.0]
+            errors = [0, 0]
+            speeds = [0.0, 0.0]
+            for index, motor in enumerate(self._motors):
+                if motor is None:
+                    continue
+                raw_deg = math.degrees(float(motor.get_motor_pos()))
+                degs[index] = self._robot_deg(index, raw_deg)
+                temps[index] = float(motor.get_motor_temperature())
+                errors[index] = int(motor.get_error_id())
+                speeds[index] = math.degrees(float(motor.get_motor_spd()))
+            return {
+                "initialized": bool(self._opened),
+                "enabled": bool(self._enabled),
+                "yaw_deg": degs[0],
+                "pitch_deg": degs[1],
+                "yaw_target_deg": targets[0],
+                "pitch_target_deg": targets[1],
+                "yaw_temp_c": temps[0],
+                "pitch_temp_c": temps[1],
+                "yaw_error": errors[0],
+                "pitch_error": errors[1],
+                "yaw_spd_dps": speeds[0],
+                "pitch_spd_dps": speeds[1],
+            }
+
+    def refresh(self, timeout: float = 0.2) -> bool:
+        """Request and wait for fresh type-1 feedback; never changes enable state.
+
+        Enabled motors get their current holding MIT command resent instead of a
+        zero-gain status frame (which would briefly drop torque).  Disabled motors
+        use the driver's status refresh.  Returns False on timeout or failure
+        instead of raising.
+        """
+        with self._lock:
+            if not self._opened or any(motor is None for motor in self._motors):
+                return False
+            motors = [motor for motor in self._motors if motor is not None]
+            if self._enabled:
+                try:
+                    send_ok = True
+                    for index, motor in enumerate(motors):
+                        result = motor.motor_mit_cmd(
+                            self._current[index], 0.0,
+                            self._kp[index], self._kd[index], 0.0,
+                        )
+                        if result is False:
+                            send_ok = False
+                except Exception:
+                    self._last_send_ok = False
+                    return False
+                self._mit_frame_count += len(motors)
+                self._last_send_ok = send_ok
+                if not send_ok:
+                    return False
+            else:
+                try:
+                    if motors_py is not None:
+                        for motor in motors:
+                            motor.set_motor_control_mode(motors_py.MotorControlMode.MIT)
+                    for motor in motors:
+                        motor.refresh_motor_status()
+                except Exception:
+                    self._last_send_ok = False
+                    return False
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            try:
+                if all(int(motor.get_response_count()) == 0 for motor in motors):
+                    return True
+            except Exception:
+                self._last_send_ok = False
+                return False
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.001)
+
+    def get_spd(self, axis: int | str) -> float:
+        """Joint speed in deg/s (zero offset does not affect speed)."""
+        return math.degrees(float(self._motor(axis).get_motor_spd()))
+
     def get_joint_deg(self, axis: int | str) -> float:
         index = _axis_index(axis)
         motor = self._motor_at(index)
@@ -308,6 +425,28 @@ class HeadController:
     def get_error(self, axis: int | str) -> int:
         return int(self._motor(axis).get_error_id())
 
+    def set_axis_gains(self, axis: int | str, kp: float, kd: float) -> None:
+        """Set one axis's MIT gains; applied on the next control tick.
+
+        ``kp`` and ``kd`` must be finite and >= 0 (ValueError otherwise).
+        """
+        index = _axis_index(axis)
+        kp_f, kd_f = _validate_gains(kp, kd)
+        with self._lock:
+            self._kp[index] = kp_f
+            self._kd[index] = kd_f
+
+    def set_gains(self, kp: float, kd: float) -> None:
+        """Set both axes' MIT gains; applied on the next control tick.
+
+        ``kp`` and ``kd`` must be finite and >= 0 (ValueError otherwise).
+        """
+        kp_f, kd_f = _validate_gains(kp, kd)
+        with self._lock:
+            for index in range(2):
+                self._kp[index] = kp_f
+                self._kd[index] = kd_f
+
     def set_limits(self, axis: int | str, min_deg: float, max_deg: float) -> None:
         if min_deg > max_deg:
             raise ValueError("min_deg must be <= max_deg")
@@ -321,13 +460,40 @@ class HeadController:
             raise PermissionError("clear_error requires confirm=True (explicit authorization)")
         self._motor(axis).clear_motor_error()
 
-    def set_zero(self, axis: int | str, *, confirm: bool = False) -> None:
-        """Write operation that changes the motor zero. Requires ``confirm=True``."""
+    def set_zero(self, axis: int | str, *, confirm: bool = False) -> bool:
+        """Write operation that changes the motor zero. Requires ``confirm=True``.
+
+        Returns True when the command was sent successfully.  Does not wait for a
+        0x7FF setup ACK (many LRO motors do not send one).
+        """
         if not confirm:
             raise PermissionError("set_zero requires confirm=True (explicit authorization)")
         if self._enabled:
             raise RuntimeError("set_zero requires disabled motors; call disable() first")
-        self._motor(axis).set_motor_zero()
+        result = self._motor(axis).set_motor_zero()
+        return True if result is None else bool(result)
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Read-only control-loop diagnostics snapshot (compatible with old callers)."""
+        now = time.monotonic()
+        last = self._control_last_tick_at
+        age_ms = int((now - last) * 1000.0) if last > 0.0 else -1
+        if age_ms < 0 and last > 0.0:
+            age_ms = 0
+        thread = self._thread
+        alive = bool(
+            self._running
+            and thread is not None
+            and thread.is_alive()
+            and 0 <= age_ms <= 1500
+        )
+        return {
+            "control_loop_alive": alive,
+            "control_age_ms": age_ms,
+            "control_ticks": int(self._control_ticks),
+            "mit_frame_count": int(self._mit_frame_count),
+            "last_send_ok": bool(self._last_send_ok),
+        }
 
     # ------------------------------------------------------------------
     # Internals
@@ -368,7 +534,9 @@ class HeadController:
         self._motors = [created[0], created[1]]
 
     def _release_motors(self) -> None:
-        self._motors = [None, None]
+        with self._lock:
+            self._motors = [None, None]
+            self._opened = False
 
     def _wait_feedback(self, timeout: float) -> None:
         motors = [motor for motor in self._motors if motor is not None]
@@ -409,6 +577,8 @@ class HeadController:
         refresh_tick = 0
         while self._running:
             next_release += self._dt
+            self._control_last_tick_at = time.monotonic()
+            self._control_ticks += 1
             commands: list[tuple[Any, float, float, float]] = []
             with self._lock:
                 if self._enabled:
@@ -418,9 +588,17 @@ class HeadController:
                         step = math.radians(self._speed[i]) * self._dt
                         self._current[i] = step_towards(self._current[i], self._final[i], step)
                         commands.append((motor, self._current[i], self._kp[i], self._kd[i]))
-            for motor, position, kp, kd in commands:
-                motor.motor_mit_cmd(position, 0.0, kp, kd, 0.0)
             if commands:
+                send_ok = True
+                for motor, position, kp, kd in commands:
+                    try:
+                        result = motor.motor_mit_cmd(position, 0.0, kp, kd, 0.0)
+                        if result is False:
+                            send_ok = False
+                    except Exception:
+                        send_ok = False
+                    self._mit_frame_count += 1
+                self._last_send_ok = send_ok
                 refresh_tick += 1
                 if refresh_tick >= 25:
                     refresh_tick = 0
@@ -431,7 +609,10 @@ class HeadController:
                         # the motor's feedback; back-to-back refresh frames can
                         # push classic CAN TEC into ERROR-PASSIVE.
                         time.sleep(0.001)
-                        motor.refresh_motor_status()
+                        try:
+                            motor.refresh_motor_status()
+                        except Exception:
+                            self._last_send_ok = False
 
             now = time.monotonic()
             if now > next_release:
