@@ -28,8 +28,13 @@ _AXIS_ALIASES = {
 }
 
 LRO_MODEL_5550 = 0
-DEFAULT_LIMIT_MIN = (-120.0, -20.0)  # [yaw, pitch] deg
-DEFAULT_LIMIT_MAX = (120.0, 39.0)
+# [yaw, pitch] deg. Pitch zero is the forward/down lower mechanical stop from
+# forward-bow calibration; -30 is the normal level posture. Keep 3 deg from
+# the mechanical travel [-60, 0].
+DEFAULT_LIMIT_MIN = (-102.0, -57.0)
+DEFAULT_LIMIT_MAX = (102.0, -3.0)
+DEFAULT_YAW_LIMITS = (DEFAULT_LIMIT_MIN[0], DEFAULT_LIMIT_MAX[0])
+DEFAULT_PITCH_LIMITS = (DEFAULT_LIMIT_MIN[1], DEFAULT_LIMIT_MAX[1])
 DEFAULT_KP = 100.0
 DEFAULT_KD = 2.0
 DEFAULT_CONTROL_DT = 0.01
@@ -88,7 +93,10 @@ class HeadController:
     ) -> None:
         """``yaw_zero`` / ``pitch_zero`` are the encoder angles (deg) of the
         mechanical zero.  All public angles (limits, status, move, look_at) are
-        in the robot frame, i.e. ``raw_deg - zero``."""
+        in the robot frame, i.e. ``raw_deg - zero``.
+
+        Forward-bow calibration records pitch 0 at the forward/down mechanical
+        lower stop; negative pitch tilts back/up (normal level posture ~= -30)."""
         if motor_factory is None:
             if motors_py is None:
                 raise RuntimeError("motors_py is not installed")
@@ -451,8 +459,18 @@ class HeadController:
         if min_deg > max_deg:
             raise ValueError("min_deg must be <= max_deg")
         index = _axis_index(axis)
-        self._limit_min[index] = float(min_deg)
-        self._limit_max[index] = float(max_deg)
+        with self._lock:
+            self._limit_min[index] = float(min_deg)
+            self._limit_max[index] = float(max_deg)
+            if self._enabled:
+                lo = self._raw_rad(index, float(min_deg))
+                hi = self._raw_rad(index, float(max_deg))
+                if (self._final[index] < lo or self._final[index] > hi
+                        or self._current[index] < lo or self._current[index] > hi):
+                    motor = self._motors[index]
+                    hold = float(motor.get_motor_pos()) if motor is not None else self._current[index]
+                    self._final[index] = hold
+                    self._current[index] = hold
 
     def clear_error(self, axis: int | str, *, confirm: bool = False) -> None:
         """Write operation. Requires ``confirm=True`` (user authorization)."""

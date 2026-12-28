@@ -421,6 +421,18 @@ class HeadControllerTest(unittest.TestCase):
         final = ctrl.diagnostics()
         self.assertFalse(final["control_loop_alive"])
 
+    def test_default_limits_match_forward_bow_calibration(self) -> None:
+        from roboparty_head import (
+            DEFAULT_LIMIT_MAX,
+            DEFAULT_LIMIT_MIN,
+            DEFAULT_PITCH_LIMITS,
+            DEFAULT_YAW_LIMITS,
+        )
+        self.assertEqual(DEFAULT_LIMIT_MIN, (-102.0, -57.0))
+        self.assertEqual(DEFAULT_LIMIT_MAX, (102.0, -3.0))
+        self.assertEqual(DEFAULT_YAW_LIMITS, (-102.0, 102.0))
+        self.assertEqual(DEFAULT_PITCH_LIMITS, (-57.0, -3.0))
+
     def test_legacy_status_and_motion_behavior_remains_compatible(self) -> None:
         factory = FakeFactory()
         ctrl = HeadController(motor_factory=factory, control_dt=0.01)
