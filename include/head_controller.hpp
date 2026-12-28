@@ -25,11 +25,14 @@ class HeadController {
     /**
      * @brief Default software limit lower bounds (deg), [yaw, pitch]; overridable via set_limits()
      *
-     * Sign convention: positive yaw = turn left, positive pitch = look up, zero = facing forward.
+     * Sign convention: positive yaw = turn left. Pitch zero is the forward/down
+     * mechanical lower stop from forward-bow calibration; negative pitch tilts
+     * back/up (normal level posture is about -30 deg). Software limits keep a
+     * 3 deg buffer from the mechanical travel [-60, 0].
      */
-    static constexpr float kDefaultLimitMin[2] = {-120.0f, -20.0f};
+    static constexpr float kDefaultLimitMin[2] = {-102.0f, -57.0f};
     /// @brief Default software limit upper bounds (deg), [yaw, pitch]; overridable via set_limits()
-    static constexpr float kDefaultLimitMax[2] = {120.0f, 39.0f};
+    static constexpr float kDefaultLimitMax[2] = {102.0f, -3.0f};
 
     /**
      * @brief Construct the head controller (does not initialize hardware; call init_motors())

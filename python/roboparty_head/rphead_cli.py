@@ -282,7 +282,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     look = sub.add_parser("look", help="move both axes")
     look.add_argument("--yaw", type=float, default=0.0)
-    look.add_argument("--pitch", type=float, default=0.0)
+    look.add_argument("--pitch", type=float, default=-30.0)
     look.add_argument("--yaw-speed", type=float, default=DEFAULT_SPEED_DEG_S)
     look.add_argument("--pitch-speed", type=float, default=DEFAULT_SPEED_DEG_S)
     look.add_argument("--hold", type=float, default=1.0)

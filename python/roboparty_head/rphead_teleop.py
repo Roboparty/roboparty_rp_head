@@ -16,10 +16,10 @@ import select
 import sys
 import time
 
+from .rphead_controller import DEFAULT_PITCH_LIMITS, DEFAULT_YAW_LIMITS
+
 DEFAULT_STEP = 2.0
 DEFAULT_SPEED = 20.0
-DEFAULT_YAW_LIMITS = (-150.0, 150.0)
-DEFAULT_PITCH_LIMITS = (-20.0, 39.0)
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -80,9 +80,9 @@ def _interactive(controller, yaw: float, pitch: float, step: float, speed: float
             elif key in ("d", "D"):
                 yaw += step
             elif key in ("w", "W"):
-                pitch += step
-            elif key in ("s", "S"):
                 pitch -= step
+            elif key in ("s", "S"):
+                pitch += step
             else:
                 continue
             yaw = _clamp(yaw, *DEFAULT_YAW_LIMITS)

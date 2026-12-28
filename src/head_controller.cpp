@@ -295,6 +295,17 @@ void HeadControllerImpl::set_limits(int axis, float min_deg, float max_deg) {
     std::lock_guard<std::mutex> lock(command_mutex_);
     limit_min_[idx] = min_deg;
     limit_max_[idx] = max_deg;
+    if (enabled_.load()) {
+        const float lo = min_deg * kDeg2Rad;
+        const float hi = max_deg * kDeg2Rad;
+        std::lock_guard<std::mutex> control_lock(control_mutex_);
+        if (final_target_[idx] < lo || final_target_[idx] > hi ||
+            cur_target_[idx] < lo || cur_target_[idx] > hi) {
+            const float hold = motors_[idx]->get_motor_pos();
+            final_target_[idx] = hold;
+            cur_target_[idx] = hold;
+        }
+    }
 }
 
 void HeadControllerImpl::enable() {
