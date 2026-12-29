@@ -197,6 +197,43 @@ class HeadControllerTest(unittest.TestCase):
         finally:
             ctrl.deinit_motors()
 
+    def test_init_feedback_timeout_disables_motors_before_releasing(self) -> None:
+        class NoRespondFactory(FakeFactory):
+            def __call__(self, **kwargs):
+                motor = super().__call__(**kwargs)
+                motor.respond_on_refresh = False
+                return motor
+
+        factory = NoRespondFactory()
+        ctrl = HeadController(motor_factory=factory)
+        with self.assertRaises(RuntimeError):
+            ctrl.init_motors(enable=True, feedback_timeout=0.02)
+        yaw = factory.motors[1]
+        pitch = factory.motors[2]
+        self.assertIn("unlock_motor", yaw.bus_actions)
+        self.assertIn("unlock_motor", pitch.bus_actions)
+        self.assertFalse(ctrl.is_enabled())
+        self.assertFalse(ctrl.is_initialized())
+        ctrl.close()
+
+    def test_enable_feedback_timeout_unlocks_kept_motors(self) -> None:
+        factory = FakeFactory()
+        ctrl = HeadController(motor_factory=factory)
+        try:
+            ctrl.init_motors(enable=False)
+            yaw = factory.motors[1]
+            pitch = factory.motors[2]
+            yaw.respond_on_refresh = False
+            pitch.respond_on_refresh = False
+            with self.assertRaises(RuntimeError):
+                ctrl.enable(feedback_timeout=0.02)
+            self.assertGreaterEqual(yaw.bus_actions.count("unlock_motor"), 1)
+            self.assertGreaterEqual(pitch.bus_actions.count("unlock_motor"), 1)
+            self.assertFalse(ctrl.is_enabled())
+            self.assertTrue(ctrl.is_initialized())
+        finally:
+            ctrl.deinit_motors()
+
     def test_enabled_refresh_reports_mit_send_failure(self) -> None:
         factory = FakeFactory()
         ctrl = HeadController(motor_factory=factory, kp=55.0, kd=5.0, control_dt=0.01)

@@ -39,6 +39,10 @@ DEFAULT_KP = 100.0
 DEFAULT_KD = 2.0
 DEFAULT_CONTROL_DT = 0.01
 DEFAULT_SPEED_DEG_S = 30.0
+# Each axis is refreshed (zero MIT feedback frame) every ~500 ms. If pending
+# response_count keeps growing past this (~1 s at 100 Hz) feedback/send is
+# stalled; motors_py gives no send return value, so this is the usable proxy.
+FEEDBACK_STALE_COUNT = 100
 
 
 def _axis_index(axis: int | str) -> int:
@@ -176,7 +180,11 @@ class HeadController:
         """
         self._create_motors()
         if not enable:
-            self._wait_feedback(feedback_timeout)
+            try:
+                self._wait_feedback(feedback_timeout)
+            except Exception:
+                self._release_motors()
+                raise
             with self._lock:
                 for i, motor in enumerate(self._motors):
                     assert motor is not None
@@ -185,35 +193,18 @@ class HeadController:
                 self._opened = True
             return
 
-        for index, motor in enumerate(self._motors):
-            assert motor is not None
-            error = int(motor.init_motor())
-            if error != 0:
-                self._release_motors()
-                raise RuntimeError(f"head motor init failed (id={self._ids[index]}, error={error})")
-            if motors_py is not None:
-                motor.set_motor_control_mode(motors_py.MotorControlMode.MIT)
-
-        self._wait_feedback(feedback_timeout)
-        with self._lock:
-            for i, motor in enumerate(self._motors):
-                assert motor is not None
-                self._current[i] = float(motor.get_motor_pos())
-                self._final[i] = self._current[i]
-            self._opened = True
-            self._enabled = True
-        self._start_control()
-
-    def enable(self, feedback_timeout: float = 0.1) -> None:
-        """Enable both motors and resume the control thread."""
-        if not self._motors[0] or not self._motors[1]:
-            raise RuntimeError("head motors not initialized: call init_motors() first")
-        for motor in self._motors:
-            assert motor is not None
-            if motors_py is not None:
-                motor.set_motor_control_mode(motors_py.MotorControlMode.MIT)
-            motor.lock_motor()
         try:
+            for index, motor in enumerate(self._motors):
+                if motor is None:
+                    raise RuntimeError("head motor not created")
+                error = int(motor.init_motor())
+                if error != 0:
+                    raise RuntimeError(
+                        f"head motor init failed (id={self._ids[index]}, error={error})"
+                    )
+                if motors_py is not None:
+                    motor.set_motor_control_mode(motors_py.MotorControlMode.MIT)
+
             self._wait_feedback(feedback_timeout)
             with self._lock:
                 for i, motor in enumerate(self._motors):
@@ -224,9 +215,37 @@ class HeadController:
                 self._enabled = True
             self._start_control()
         except Exception:
+            # init_motor()/lock_motor() may already have enabled torque; make
+            # sure both motors are explicitly disabled before dropping refs.
+            self._unlock_motors_safely(self._motors)
+            self._release_motors()
+            raise
+
+    def enable(self, feedback_timeout: float = 0.1) -> None:
+        """Enable both motors and resume the control thread."""
+        if not self._motors[0] or not self._motors[1]:
+            raise RuntimeError("head motors not initialized: call init_motors() first")
+        motors = list(self._motors)
+        try:
             for motor in self._motors:
-                assert motor is not None
-                motor.unlock_motor()
+                if motor is None:
+                    raise RuntimeError("head motor not created")
+                if motors_py is not None:
+                    motor.set_motor_control_mode(motors_py.MotorControlMode.MIT)
+                motor.lock_motor()
+            self._wait_feedback(feedback_timeout)
+            with self._lock:
+                for i, motor in enumerate(self._motors):
+                    assert motor is not None
+                    self._current[i] = float(motor.get_motor_pos())
+                    self._final[i] = self._current[i]
+                self._opened = True
+                self._enabled = True
+            self._start_control()
+        except Exception:
+            self._unlock_motors_safely(motors)
+            with self._lock:
+                self._enabled = False
             raise
 
     def disable(self) -> None:
@@ -551,10 +570,21 @@ class HeadController:
             raise
         self._motors = [created[0], created[1]]
 
+    @staticmethod
+    def _unlock_motors_safely(motors) -> None:
+        for motor in motors:
+            if motor is None:
+                continue
+            try:
+                motor.unlock_motor()
+            except Exception:
+                pass
+
     def _release_motors(self) -> None:
         with self._lock:
             self._motors = [None, None]
             self._opened = False
+            self._enabled = False
 
     def _wait_feedback(self, timeout: float) -> None:
         motors = [motor for motor in self._motors if motor is not None]
@@ -573,7 +603,8 @@ class HeadController:
                 return
             time.sleep(0.001)
         if any(int(motor.get_response_count()) != 0 for motor in motors):
-            self._release_motors()
+            # Callers own cleanup: enable()/init_motors() must still be able to
+            # unlock the same motor objects after a feedback timeout.
             raise RuntimeError("head motor feedback timeout")
 
     def _start_control(self) -> None:
@@ -612,6 +643,11 @@ class HeadController:
                     try:
                         result = motor.motor_mit_cmd(position, 0.0, kp, kd, 0.0)
                         if result is False:
+                            send_ok = False
+                        try:
+                            if int(motor.get_response_count()) > FEEDBACK_STALE_COUNT:
+                                send_ok = False
+                        except Exception:
                             send_ok = False
                     except Exception:
                         send_ok = False
